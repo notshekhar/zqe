@@ -634,6 +634,26 @@ pub const Engine = struct {
         }
     }
 
+    fn removeFromPriority(self: *Engine, q: *Queue, id: JobId) !void {
+        var rebuild = queue_mod.PriorityHeap.init(self.alloc, {});
+        while (q.priority.removeOrNull()) |x| {
+            if (x.id == id) continue;
+            try rebuild.add(x);
+        }
+        q.priority.deinit();
+        q.priority = rebuild;
+    }
+
+    fn removeFromDelayed(self: *Engine, q: *Queue, id: JobId) !void {
+        var rebuild = queue_mod.DelayedHeap.init(self.alloc, {});
+        while (q.delayed.removeOrNull()) |x| {
+            if (x.id == id) continue;
+            try rebuild.add(x);
+        }
+        q.delayed.deinit();
+        q.delayed = rebuild;
+    }
+
     fn applyClaim(self: *Engine, body: []const u8) !void {
         var r = try codec.Reader.init(body);
         var id: JobId = 0;
@@ -649,10 +669,12 @@ pub const Engine = struct {
         }
         const job = self.jobs.get(id) orelse return;
         const q = self.queues.get(job.queue) orelse return;
-        // Remove from waiting/priority if still there
         if (q.removeWaiting(id)) |_| {}
-        // Note: priority heap removal by id not supported here cheaply; replay will see
-        // proper order if claim follows push.
+        switch (job.state) {
+            .priority => try self.removeFromPriority(q, id),
+            .delayed => try self.removeFromDelayed(q, id),
+            else => {},
+        }
         job.state = .active;
         try q.active.put(id, .{
             .job_id = id,
@@ -671,6 +693,16 @@ pub const Engine = struct {
         const job = self.jobs.get(id) orelse return;
         const q = self.queues.get(job.queue) orelse return;
         _ = q.active.remove(id);
+        // Defensive: drop dangling refs if ack arrives without preceding claim
+        // during replay (or for any non-active state).
+        switch (job.state) {
+            .priority => try self.removeFromPriority(q, id),
+            .delayed => try self.removeFromDelayed(q, id),
+            .waiting => {
+                if (q.removeWaiting(id)) |_| {}
+            },
+            else => {},
+        }
         _ = self.jobs.remove(id);
         job.deinit();
         self.alloc.destroy(job);
@@ -693,6 +725,16 @@ pub const Engine = struct {
         const q = self.queues.get(job.queue) orelse return;
         job.attempts = attempt;
         _ = q.active.remove(id);
+        // Defensive: ensure no stale refs in ready heaps (replay safety if
+        // fail arrived without matching claim).
+        switch (job.state) {
+            .priority => try self.removeFromPriority(q, id),
+            .delayed => try self.removeFromDelayed(q, id),
+            .waiting => {
+                if (q.removeWaiting(id)) |_| {}
+            },
+            else => {},
+        }
         if (retry_at) |ra| {
             job.state = .delayed;
             job.process_at = ra;
@@ -710,15 +752,7 @@ pub const Engine = struct {
         }
         const job = self.jobs.get(id) orelse return;
         const q = self.queues.get(job.queue) orelse return;
-        // Find in delayed heap and remove. Heap doesn't support O(1) remove by key,
-        // but a full rebuild is cheap on small N. Easier: scan and rebuild.
-        var rebuild = queue_mod.DelayedHeap.init(self.alloc, {});
-        while (q.delayed.removeOrNull()) |x| {
-            if (x.id == id) continue;
-            try rebuild.add(x);
-        }
-        q.delayed.deinit();
-        q.delayed = rebuild;
+        try self.removeFromDelayed(q, id);
 
         if (job.priority != 0) {
             job.state = .priority;
