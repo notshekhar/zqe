@@ -1,0 +1,21 @@
+# Zig build artifacts
+.zig-cache/
+zig-out/
+
+# Runtime / generated data
+data/
+
+# Node.js client
+clients/node/node_modules/
+clients/node/dist/
+
+# Common OS / editor files
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+
+# IDE / editor dirs
+.idea/
+.vscode/
