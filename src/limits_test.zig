@@ -5,11 +5,11 @@ const engine_mod = @import("engine.zig");
 const queue_mod = @import("queue.zig");
 
 fn tmpDirPath(buf: []u8) ![]const u8 {
-    const v = std.crypto.random.int(u64);
+    const v = @import("testutil.zig").uniqueId();
     return std.fmt.bufPrint(buf, "/tmp/zqe-test-{x:0>16}", .{v});
 }
 fn removeTree(p: []const u8) void {
-    std.fs.cwd().deleteTree(p) catch {};
+    @import("testutil.zig").rmTree(p);
 }
 
 test "max_depth rejects push when full" {
@@ -18,7 +18,7 @@ test "max_depth rejects push when full" {
     const dir = try tmpDirPath(&pb);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.createQueue("q", .{ .max_depth = 2 });
@@ -44,7 +44,7 @@ test "payload too large rejected" {
     const dir = try tmpDirPath(&pb);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.createQueue("q", .{ .max_payload_bytes = 16 });
@@ -65,7 +65,7 @@ test "idempotency dedupes within TTL" {
     const dir = try tmpDirPath(&pb);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.createQueue("q", .{ .idempotency_ttl_ms = 60_000 });
@@ -108,7 +108,7 @@ test "QueueDraining mapped to error" {
     const dir = try tmpDirPath(&pb);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{ .queue = "q", .payload = "x" });

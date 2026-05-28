@@ -12,8 +12,8 @@ pub const Scheduler = struct {
     engine: *Engine,
     tick_ms: u32,
     thread: ?std.Thread = null,
-    mu: std.Thread.Mutex = .{},
-    cv: std.Thread.Condition = .{},
+    // Zig 0.16 dropped Condition.timedWait; use an Event for periodic-with-early-wake.
+    wake: std.Io.Event = .unset,
     shutdown: std.atomic.Value(bool) = .init(false),
 
     pub fn start(alloc: std.mem.Allocator, engine: *Engine, tick_ms: u32) !*Scheduler {
@@ -25,19 +25,18 @@ pub const Scheduler = struct {
 
     pub fn stop(self: *Scheduler) void {
         self.shutdown.store(true, .release);
-        self.mu.lock();
-        self.cv.signal();
-        self.mu.unlock();
+        self.wake.set(self.engine.wal.io);
         if (self.thread) |t| t.join();
         self.alloc.destroy(self);
     }
 
     fn loop(self: *Scheduler) void {
+        const io = self.engine.wal.io;
         while (true) {
-            self.mu.lock();
-            const timeout_ns: u64 = @as(u64, self.tick_ms) * std.time.ns_per_ms;
-            self.cv.timedWait(&self.mu, timeout_ns) catch {};
-            self.mu.unlock();
+            self.wake.waitTimeout(io, .{ .duration = .{
+                .raw = .{ .nanoseconds = @as(i96, self.tick_ms) * std.time.ns_per_ms },
+                .clock = .awake,
+            } }) catch {};
 
             if (self.shutdown.load(.acquire)) return;
 
@@ -51,12 +50,12 @@ pub const Scheduler = struct {
         var names: std.ArrayList([]const u8) = .empty;
         defer names.deinit(self.alloc);
 
-        self.engine.global_mu.lock();
+        self.engine.global_mu.lockUncancelable(self.engine.wal.io);
         var it = self.engine.queues.valueIterator();
         while (it.next()) |qp| {
             names.append(self.alloc, qp.*.name) catch {};
         }
-        self.engine.global_mu.unlock();
+        self.engine.global_mu.unlock(self.engine.wal.io);
 
         for (names.items) |qname| {
             _ = self.engine.promoteReady(qname) catch |e| {

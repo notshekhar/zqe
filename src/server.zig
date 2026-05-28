@@ -31,7 +31,7 @@ pub const Server = struct {
     dispatcher: *dispatcher_mod.Dispatcher,
     scheduler: *scheduler_mod.Scheduler,
     metrics: ?*metrics_mod.Metrics = null,
-    server: ?std.net.Server = null,
+    server: ?std.Io.net.Server = null,
     accept_thread: ?std.Thread = null,
     shutdown: std.atomic.Value(bool) = .init(false),
     next_conn_id: std.atomic.Value(u64) = .init(1),
@@ -52,21 +52,22 @@ pub const Server = struct {
             self.metrics = try metrics_mod.Metrics.start(alloc, eng, opts.metrics_addr, opts.metrics_port);
         }
 
-        const addr = try std.net.Address.parseIp(opts.listen_addr, opts.listen_port);
-        self.server = try addr.listen(.{ .reuse_address = true });
-        log.info("server listening on {s}:{d}", .{ opts.listen_addr, self.server.?.listen_address.getPort() });
+        const io = eng.wal.io;
+        const addr = try std.Io.net.IpAddress.parse(opts.listen_addr, opts.listen_port);
+        self.server = try addr.listen(io, .{ .reuse_address = true });
+        log.info("server listening on {s}:{d}", .{ opts.listen_addr, self.server.?.socket.address.getPort() });
 
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
         return self;
     }
 
     pub fn boundPort(self: *Server) u16 {
-        return if (self.server) |s| s.listen_address.getPort() else 0;
+        return if (self.server) |s| s.socket.address.getPort() else 0;
     }
 
     pub fn stop(self: *Server) void {
         self.shutdown.store(true, .release);
-        if (self.server) |*s| s.deinit();
+        if (self.server) |*s| s.deinit(self.engine.wal.io);
         if (self.accept_thread) |t| t.join();
         if (self.metrics) |m| m.stop();
         self.scheduler.stop();
@@ -79,8 +80,9 @@ pub const Server = struct {
     }
 
     fn acceptLoop(self: *Server) void {
+        const io = self.engine.wal.io;
         while (!self.shutdown.load(.acquire)) {
-            const conn = (self.server.?.accept()) catch |e| switch (e) {
+            const stream = (self.server.?.accept(io)) catch |e| switch (e) {
                 error.SocketNotListening => return,
                 else => {
                     log.warn("accept failed: {s}", .{@errorName(e)});
@@ -89,17 +91,17 @@ pub const Server = struct {
             };
             const conn_id = self.next_conn_id.fetchAdd(1, .monotonic);
             const handler = self.alloc.create(ConnHandler) catch {
-                conn.stream.close();
+                stream.close(io);
                 continue;
             };
             handler.* = .{
                 .server = self,
                 .conn_id = conn_id,
-                .stream = conn.stream,
-                .addr = conn.address,
+                .stream = stream,
+                .addr = stream.socket.address,
             };
             const t = std.Thread.spawn(.{}, ConnHandler.run, .{handler}) catch {
-                conn.stream.close();
+                stream.close(io);
                 self.alloc.destroy(handler);
                 continue;
             };
@@ -123,9 +125,11 @@ fn dispatcherKick(ctx: *anyopaque, queue_name: []const u8) void {
 
 fn consumerSend(ctx: *anyopaque, bytes: []const u8) anyerror!void {
     const h: *ConnHandler = @ptrCast(@alignCast(ctx));
-    h.write_mu.lock();
-    defer h.write_mu.unlock();
-    try h.stream.writeAll(bytes);
+    const conn_io = h.io();
+    h.write_mu.lockUncancelable(conn_io);
+    defer h.write_mu.unlock(conn_io);
+    try h.writer.interface.writeAll(bytes);
+    try h.writer.interface.flush();
 }
 
 const Subscription = struct {
@@ -136,22 +140,34 @@ const Subscription = struct {
 const ConnHandler = struct {
     server: *Server,
     conn_id: u64,
-    stream: std.net.Stream,
-    addr: std.net.Address,
+    stream: std.Io.net.Stream,
+    addr: std.Io.net.IpAddress,
     state: ConnState = .open,
     role: protocol.Role = .producer,
     client_name: [64]u8 = [_]u8{0} ** 64,
     client_name_len: usize = 0,
-    write_mu: std.Thread.Mutex = .{},
+    write_mu: std.Io.Mutex = .init,
     subscriptions: std.ArrayList(Subscription) = .empty,
+    // Write side (guarded by write_mu); initialized in run().
+    writer: std.Io.net.Stream.Writer = undefined,
+    write_buf: [64 * 1024]u8 = undefined,
+
+    fn io(self: *ConnHandler) std.Io {
+        return self.server.engine.wal.io;
+    }
 
     fn run(self: *ConnHandler) void {
         defer self.teardown();
+        const conn_io = self.io();
 
-        var reader = frame_mod.Reader{ .alloc = self.server.alloc, .stream = self.stream };
+        self.writer = self.stream.writer(conn_io, &self.write_buf);
+
+        var read_buf: [64 * 1024]u8 = undefined;
+        var stream_reader = self.stream.reader(conn_io, &read_buf);
+        var reader = frame_mod.Reader{ .alloc = self.server.alloc, .r = &stream_reader.interface };
         defer reader.deinit();
 
-        log.info("conn {d} accepted from {f}", .{ self.conn_id, self.addr });
+        log.info("conn {d} accepted", .{self.conn_id});
 
         while (true) {
             const f = reader.next() catch |e| switch (e) {
@@ -179,7 +195,7 @@ const ConnHandler = struct {
             self.server.alloc.free(sub.queue_name);
         }
         self.subscriptions.deinit(self.server.alloc);
-        self.stream.close();
+        self.stream.close(self.io());
         self.server.alloc.destroy(self);
     }
 
@@ -243,7 +259,7 @@ const ConnHandler = struct {
         while (try r.next()) |field| {
             switch (codec.Tag.fromU8(field.tag) orelse continue) {
                 .client_name => client_name = field.value,
-                .role => role = std.meta.intToEnum(protocol.Role, try codec.readU8(field.value)) catch protocol.Role.producer,
+                .role => role = std.enums.fromInt(protocol.Role, try codec.readU8(field.value)) orelse protocol.Role.producer,
                 .auth_token => token = field.value,
                 else => {},
             }
@@ -489,9 +505,11 @@ const ConnHandler = struct {
     }
 
     fn sendFrame(self: *ConnHandler, f: frame_mod.Frame) !void {
-        self.write_mu.lock();
-        defer self.write_mu.unlock();
-        try frame_mod.writeFrame(self.stream, f);
+        const conn_io = self.io();
+        self.write_mu.lockUncancelable(conn_io);
+        defer self.write_mu.unlock(conn_io);
+        try frame_mod.writeFrame(&self.writer.interface, f);
+        try self.writer.interface.flush();
     }
 
     fn handleSubscribe(self: *ConnHandler, f: frame_mod.Frame) !void {

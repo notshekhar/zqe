@@ -80,10 +80,11 @@ pub fn decodeHeader(buf: *const [header_size]u8) DecodeError!ParsedHeader {
     };
 }
 
-/// Streaming reader. Owns `body_buf` between calls.
+/// Streaming reader. Owns `body_buf` between calls. Reads from a buffered
+/// `std.Io.Reader` (e.g. a net Stream.Reader interface) supplied by the caller.
 pub const Reader = struct {
     alloc: std.mem.Allocator,
-    stream: std.net.Stream,
+    r: *std.Io.Reader,
     body_buf: std.ArrayList(u8) = .empty,
     max_frame_bytes: u32 = max_frame_bytes_default,
 
@@ -95,15 +96,15 @@ pub const Reader = struct {
     /// Body is valid until next call.
     pub fn next(self: *Reader) !Frame {
         var hdr: [header_size]u8 = undefined;
-        try self.readAll(&hdr);
+        try self.r.readSliceAll(&hdr);
         const ph = try decodeHeader(&hdr);
         if (ph.body_len > self.max_frame_bytes) return error.TooLarge;
 
         try self.body_buf.resize(self.alloc, ph.body_len);
-        if (ph.body_len > 0) try self.readAll(self.body_buf.items);
+        if (ph.body_len > 0) try self.r.readSliceAll(self.body_buf.items);
 
         var trailer: [4]u8 = undefined;
-        try self.readAll(&trailer);
+        try self.r.readSliceAll(&trailer);
         const claimed_crc = std.mem.readInt(u32, &trailer, .little);
 
         var h: crc_mod.Hasher = .{};
@@ -117,14 +118,5 @@ pub const Reader = struct {
             .corr_id = ph.corr_id,
             .body = self.body_buf.items,
         };
-    }
-
-    fn readAll(self: *Reader, buf: []u8) !void {
-        var pos: usize = 0;
-        while (pos < buf.len) {
-            const n = try self.stream.read(buf[pos..]);
-            if (n == 0) return error.EndOfStream;
-            pos += n;
-        }
     }
 };

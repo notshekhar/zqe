@@ -7,51 +7,59 @@ const Engine = @import("engine.zig").Engine;
 pub const Metrics = struct {
     alloc: std.mem.Allocator,
     engine: *Engine,
-    server: ?std.net.Server = null,
+    server: ?std.Io.net.Server = null,
     thread: ?std.Thread = null,
     shutdown: std.atomic.Value(bool) = .init(false),
+
+    fn io(self: *Metrics) std.Io {
+        return self.engine.wal.io;
+    }
 
     pub fn start(alloc: std.mem.Allocator, eng: *Engine, addr: []const u8, port: u16) !*Metrics {
         const self = try alloc.create(Metrics);
         self.* = .{ .alloc = alloc, .engine = eng };
-        const a = try std.net.Address.parseIp(addr, port);
-        self.server = try a.listen(.{ .reuse_address = true });
-        log.info("metrics listening on {s}:{d}", .{ addr, self.server.?.listen_address.getPort() });
+        const a = try std.Io.net.IpAddress.parse(addr, port);
+        self.server = try a.listen(eng.wal.io, .{ .reuse_address = true });
+        log.info("metrics listening on {s}:{d}", .{ addr, self.server.?.socket.address.getPort() });
         self.thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
         return self;
     }
 
     pub fn boundPort(self: *Metrics) u16 {
-        return if (self.server) |s| s.listen_address.getPort() else 0;
+        return if (self.server) |s| s.socket.address.getPort() else 0;
     }
 
     pub fn stop(self: *Metrics) void {
         self.shutdown.store(true, .release);
-        if (self.server) |*s| s.deinit();
+        if (self.server) |*s| s.deinit(self.io());
         if (self.thread) |t| t.join();
         self.alloc.destroy(self);
     }
 
     fn acceptLoop(self: *Metrics) void {
+        const m_io = self.io();
         while (!self.shutdown.load(.acquire)) {
-            const conn = self.server.?.accept() catch |e| switch (e) {
+            var stream = self.server.?.accept(m_io) catch |e| switch (e) {
                 error.SocketNotListening => return,
                 else => {
                     log.warn("metrics accept: {s}", .{@errorName(e)});
                     return;
                 },
             };
-            self.handle(conn.stream) catch |e| {
+            self.handle(&stream) catch |e| {
                 log.warn("metrics handle: {s}", .{@errorName(e)});
             };
-            conn.stream.close();
+            stream.close(m_io);
         }
     }
 
-    fn handle(self: *Metrics, stream: std.net.Stream) !void {
+    fn handle(self: *Metrics, stream: *std.Io.net.Stream) !void {
+        const m_io = self.io();
         // Read request line + headers (we ignore content; just need URL line).
+        var rbuf: [4096]u8 = undefined;
+        var sr = stream.reader(m_io, &rbuf);
         var buf: [4096]u8 = undefined;
-        const n = try stream.read(&buf);
+        const n = try sr.interface.readSliceShort(&buf);
         if (n == 0) return;
         const req = buf[0..n];
 
@@ -60,16 +68,21 @@ pub const Metrics = struct {
         const space2 = std.mem.indexOfScalar(u8, after, ' ') orelse return;
         const path = after[0..space2];
 
+        var wbuf: [4096]u8 = undefined;
+        var sw = stream.writer(m_io, &wbuf);
+        const w = &sw.interface;
+
         if (std.mem.eql(u8, path, "/metrics")) {
-            try self.writeMetrics(stream);
+            try self.writeMetrics(w);
         } else if (std.mem.eql(u8, path, "/healthz")) {
-            try stream.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK");
+            try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK");
         } else {
-            try stream.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            try w.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         }
+        try w.flush();
     }
 
-    fn writeMetrics(self: *Metrics, stream: std.net.Stream) !void {
+    fn writeMetrics(self: *Metrics, stream: *std.Io.Writer) !void {
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.alloc);
 

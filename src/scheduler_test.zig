@@ -5,12 +5,12 @@ const engine_mod = @import("engine.zig");
 const scheduler_mod = @import("scheduler.zig");
 
 fn tmpDirPath(buf: []u8) ![]const u8 {
-    const v = std.crypto.random.int(u64);
+    const v = @import("testutil.zig").uniqueId();
     return std.fmt.bufPrint(buf, "/tmp/zqe-test-{x:0>16}", .{v});
 }
 
 fn removeTree(path: []const u8) void {
-    std.fs.cwd().deleteTree(path) catch {};
+    @import("testutil.zig").rmTree(path);
 }
 
 test "scheduler promotes delayed jobs" {
@@ -19,7 +19,7 @@ test "scheduler promotes delayed jobs" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
     var sch = try scheduler_mod.Scheduler.start(alloc, eng, 10);
 
@@ -27,7 +27,7 @@ test "scheduler promotes delayed jobs" {
     var d = eng.queueDepth("q");
     try testing.expectEqual(@as(usize, 1), d.delayed);
 
-    std.Thread.sleep(80 * std.time.ns_per_ms);
+    @import("testutil.zig").sleepMs(80);
 
     d = eng.queueDepth("q");
     try testing.expectEqual(@as(usize, 0), d.delayed);
@@ -48,7 +48,7 @@ test "scheduler reclaims expired leases" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
     var sch = try scheduler_mod.Scheduler.start(alloc, eng, 10);
 
@@ -68,7 +68,7 @@ test "scheduler reclaims expired leases" {
     try testing.expectEqual(@as(usize, 1), d.active);
 
     // Wait for lease expiry + reclaim + backoff promote
-    std.Thread.sleep(150 * std.time.ns_per_ms);
+    @import("testutil.zig").sleepMs(150);
 
     d = eng.queueDepth("q");
     try testing.expectEqual(@as(usize, 0), d.active);
@@ -92,7 +92,7 @@ test "extend prevents reclaim" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{ .queue = "q", .payload = "x", .lease_ms = 30 });
@@ -100,10 +100,10 @@ test "extend prevents reclaim" {
 
     // Extend by 500ms
     const new_exp = try eng.extend(id, 7, 500);
-    try testing.expect(new_exp > std.time.milliTimestamp() + 400);
+    try testing.expect(new_exp > @import("clock.zig").nowMs() + 400);
 
     // Wait past original 30ms lease
-    std.Thread.sleep(60 * std.time.ns_per_ms);
+    @import("testutil.zig").sleepMs(60);
 
     _ = try eng.reclaimExpired("q");
     const d = eng.queueDepth("q");
@@ -122,7 +122,7 @@ test "extend from wrong owner rejected" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{ .queue = "q", .payload = "x", .lease_ms = 30_000 });

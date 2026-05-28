@@ -4,12 +4,12 @@ const wal_mod = @import("wal/wal.zig");
 const engine_mod = @import("engine.zig");
 
 fn tmpDirPath(buf: []u8) ![]const u8 {
-    const v = std.crypto.random.int(u64);
+    const v = @import("testutil.zig").uniqueId();
     return std.fmt.bufPrint(buf, "/tmp/zqe-test-{x:0>16}", .{v});
 }
 
 fn removeTree(path: []const u8) void {
-    std.fs.cwd().deleteTree(path) catch {};
+    @import("testutil.zig").rmTree(path);
 }
 
 test "engine push + claim + ack basic" {
@@ -18,7 +18,7 @@ test "engine push + claim + ack basic" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     const id = try eng.push(.{ .queue = "emails", .payload = "send" });
@@ -48,7 +48,7 @@ test "engine ack wrong owner errors" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     const id = try eng.push(.{ .queue = "q", .payload = "x" });
@@ -68,14 +68,14 @@ test "engine delayed promote" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{ .queue = "q", .payload = "x", .delay_ms = 1 });
     var d = eng.queueDepth("q");
     try testing.expectEqual(@as(usize, 1), d.delayed);
 
-    std.Thread.sleep(20 * std.time.ns_per_ms);
+    @import("testutil.zig").sleepMs(20);
 
     const promoted = try eng.promoteReady("q");
     try testing.expectEqual(@as(usize, 1), promoted);
@@ -98,7 +98,7 @@ test "engine priority order" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     const low = try eng.push(.{ .queue = "q", .payload = "a", .priority = 10 });
@@ -128,7 +128,7 @@ test "engine recovery from WAL after restart" {
 
     var ids: [3]u64 = undefined;
     {
-        var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         var eng = try engine_mod.Engine.open(alloc, wal);
 
         ids[0] = try eng.push(.{ .queue = "q", .payload = "one" });
@@ -146,7 +146,7 @@ test "engine recovery from WAL after restart" {
 
     // Restart, verify state
     {
-        var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         var eng = try engine_mod.Engine.open(alloc, wal);
 
         const d = eng.queueDepth("q");
@@ -177,7 +177,7 @@ test "engine recovery with priority push+claim+ack then new priority push" {
     defer removeTree(dir);
 
     {
-        var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         var eng = try engine_mod.Engine.open(alloc, wal);
 
         const a = try eng.push(.{ .queue = "p", .payload = "a", .priority = 5 });
@@ -190,7 +190,7 @@ test "engine recovery with priority push+claim+ack then new priority push" {
     }
 
     {
-        var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         var eng = try engine_mod.Engine.open(alloc, wal);
 
         // Post-replay: heap must be empty; pushing a new priority job
@@ -219,7 +219,7 @@ test "engine recovery with multiple priority jobs interleaved" {
 
     var remaining: [2]u64 = undefined;
     {
-        var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         var eng = try engine_mod.Engine.open(alloc, wal);
 
         const hi = try eng.push(.{ .queue = "p", .payload = "hi", .priority = 1 });
@@ -239,7 +239,7 @@ test "engine recovery with multiple priority jobs interleaved" {
     }
 
     {
-        var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         var eng = try engine_mod.Engine.open(alloc, wal);
 
         const d = eng.queueDepth("p");
@@ -266,7 +266,7 @@ test "engine recovery with priority fail then retry" {
     defer removeTree(dir);
 
     {
-        var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         var eng = try engine_mod.Engine.open(alloc, wal);
 
         const id = try eng.push(.{
@@ -289,7 +289,7 @@ test "engine recovery with priority fail then retry" {
     }
 
     {
-        var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         var eng = try engine_mod.Engine.open(alloc, wal);
 
         const d = eng.queueDepth("p");
@@ -311,7 +311,7 @@ test "engine fail with retry creates delayed entry" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     const id = try eng.push(.{
@@ -331,7 +331,7 @@ test "engine fail with retry creates delayed entry" {
     try testing.expectEqual(@as(usize, 1), d.delayed);
 
     // After enough time, promote, claim, ack
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    @import("testutil.zig").sleepMs(50);
     _ = try eng.promoteReady("q");
     const c2 = (try eng.claimNext("q", 1)).?;
     try eng.ack(c2, 1);

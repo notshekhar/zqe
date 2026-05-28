@@ -21,7 +21,7 @@ pub const Manifest = struct {
 pub const file_name: []const u8 = "manifest";
 pub const tmp_name: []const u8 = "manifest.tmp";
 
-pub fn write(alloc: std.mem.Allocator, dir: std.fs.Dir, m: Manifest) !void {
+pub fn write(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, m: Manifest) !void {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
 
@@ -46,19 +46,19 @@ pub fn write(alloc: std.mem.Allocator, dir: std.fs.Dir, m: Manifest) !void {
     std.mem.writeInt(u32, &w4, c, .little);
     try buf.appendSlice(alloc, &w4);
 
-    const f = try dir.createFile(tmp_name, .{ .truncate = true });
+    const f = try dir.createFile(io, tmp_name, .{ .truncate = true });
     {
-        defer f.close();
-        try f.writeAll(buf.items);
-        try f.sync();
+        defer f.close(io);
+        try f.writePositionalAll(io, buf.items, 0);
+        try f.sync(io);
     }
-    try dir.rename(tmp_name, file_name);
+    try dir.rename(tmp_name, dir, file_name, io);
 
     // fsync directory (best-effort)
-    if (dir.openFile(".", .{})) |dh| {
+    if (dir.openFile(io, ".", .{})) |dh| {
         var h = dh;
-        h.sync() catch {};
-        h.close();
+        h.sync(io) catch {};
+        h.close(io);
     } else |_| {}
 }
 
@@ -70,16 +70,16 @@ pub const ReadError = error{
     Truncated,
 };
 
-pub fn read(alloc: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
-    var f = dir.openFile(file_name, .{}) catch |e| switch (e) {
+pub fn read(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !Manifest {
+    var f = dir.openFile(io, file_name, .{}) catch |e| switch (e) {
         error.FileNotFound => return error.NotFound,
         else => return e,
     };
-    defer f.close();
-    const stat = try f.stat();
-    const buf = try alloc.alloc(u8, stat.size);
+    defer f.close(io);
+    const size = try f.length(io);
+    const buf = try alloc.alloc(u8, size);
     defer alloc.free(buf);
-    const got = try f.readAll(buf);
+    const got = try f.readPositionalAll(io, buf, 0);
     if (got != buf.len) return error.Truncated;
 
     if (buf.len < magic.len + 4 + 8 + 8 + 2 + 4) return error.Truncated;

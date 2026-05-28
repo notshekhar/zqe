@@ -13,7 +13,11 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const alloc = gpa.allocator();
 
-    var wal = try wal_mod.Wal.open(alloc, .{
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var wal = try wal_mod.Wal.open(alloc, io, .{
         .dir_path = "data/wal",
         .fsync_mode = .always,
         .fsync_batch_window_us = 500,
@@ -42,7 +46,7 @@ pub fn main() !void {
     std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
 
     while (!shutdown.load(.acquire)) {
-        std.Thread.sleep(100 * std.time.ns_per_ms);
+        io.sleep(.{ .nanoseconds = 100 * std.time.ns_per_ms }, .awake) catch {};
     }
 
     log.info("shutting down", .{});
@@ -51,6 +55,6 @@ pub fn main() !void {
 
 var shutdown: std.atomic.Value(bool) = .init(false);
 
-fn sigHandler(_: i32) callconv(.c) void {
+fn sigHandler(_: std.posix.SIG) callconv(.c) void {
     shutdown.store(true, .release);
 }

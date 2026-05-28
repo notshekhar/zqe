@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const tu = @import("testutil.zig");
 const wal_mod = @import("wal/wal.zig");
 const engine_mod = @import("engine.zig");
 const server_mod = @import("server.zig");
@@ -7,13 +8,42 @@ const frame_mod = @import("frame.zig");
 const protocol = @import("protocol.zig");
 const codec = @import("codec.zig");
 
+/// Client connection wrapper holding a persistent buffered reader/writer over a
+/// net Stream (Zig 0.16 net I/O). Heap-allocated so its buffers stay put.
+const TestConn = struct {
+    stream: std.Io.net.Stream,
+    reader: std.Io.net.Stream.Reader = undefined,
+    writer: std.Io.net.Stream.Writer = undefined,
+    rbuf: [64 * 1024]u8 = undefined,
+    wbuf: [64 * 1024]u8 = undefined,
+
+    fn connect(addr: std.Io.net.IpAddress) !*TestConn {
+        const io = tu.io();
+        const self = try testing.allocator.create(TestConn);
+        self.* = .{ .stream = try addr.connect(io, .{ .mode = .stream }) };
+        self.reader = self.stream.reader(io, &self.rbuf);
+        self.writer = self.stream.writer(io, &self.wbuf);
+        return self;
+    }
+
+    fn close(self: *TestConn) void {
+        self.stream.close(tu.io());
+        testing.allocator.destroy(self);
+    }
+};
+
+fn sendFrame(tc: *TestConn, f: frame_mod.Frame) !void {
+    try frame_mod.writeFrame(&tc.writer.interface, f);
+    try tc.writer.interface.flush();
+}
+
 fn tmpDirPath(buf: []u8) ![]const u8 {
-    const v = std.crypto.random.int(u64);
+    const v = @import("testutil.zig").uniqueId();
     return std.fmt.bufPrint(buf, "/tmp/zqe-test-{x:0>16}", .{v});
 }
 
 fn removeTree(path: []const u8) void {
-    std.fs.cwd().deleteTree(path) catch {};
+    @import("testutil.zig").rmTree(path);
 }
 
 const TestEnv = struct {
@@ -25,7 +55,7 @@ const TestEnv = struct {
     port: u16,
 
     fn start(alloc: std.mem.Allocator, dir: []const u8, opts: server_mod.ServerOptions) !TestEnv {
-        const wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+        const wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
         const eng = try engine_mod.Engine.open(alloc, wal);
         var srv_opts = opts;
         srv_opts.listen_port = 0; // ephemeral
@@ -47,22 +77,22 @@ const TestEnv = struct {
     }
 };
 
-fn sendHello(stream: std.net.Stream, alloc: std.mem.Allocator, role: protocol.Role, token: []const u8, corr_id: u64) !void {
+fn sendHello(stream: *TestConn, alloc: std.mem.Allocator, role: protocol.Role, token: []const u8, corr_id: u64) !void {
     var w = codec.Writer.init(alloc);
     defer w.deinit();
     try w.begin();
     try w.putString(.client_name, "test-client");
     try w.putU8(.role, @intFromEnum(role));
     try w.putString(.auth_token, token);
-    try frame_mod.writeFrame(stream, .{
+    try sendFrame(stream, .{
         .opcode = .hello,
         .corr_id = corr_id,
         .body = w.finish(),
     });
 }
 
-fn readFrame(stream: std.net.Stream, alloc: std.mem.Allocator) !struct { f: frame_mod.Frame, body_owned: []u8 } {
-    var r = frame_mod.Reader{ .alloc = alloc, .stream = stream };
+fn readFrame(stream: *TestConn, alloc: std.mem.Allocator) !struct { f: frame_mod.Frame, body_owned: []u8 } {
+    var r = frame_mod.Reader{ .alloc = alloc, .r = &stream.reader.interface };
     const f = try r.next();
     const owned = try alloc.dupe(u8, f.body);
     r.deinit();
@@ -83,8 +113,8 @@ test "server: hello + pong roundtrip" {
     var env = try TestEnv.start(alloc, dir, .{});
     defer env.stop();
 
-    const addr = try std.net.Address.parseIp("127.0.0.1", env.port);
-    var stream = try std.net.tcpConnectToAddress(addr);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", env.port);
+    var stream = try TestConn.connect(addr);
     defer stream.close();
 
     try sendHello(stream, alloc, .producer, "", 42);
@@ -97,7 +127,7 @@ test "server: hello + pong roundtrip" {
     // Ping
     var nonce_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &nonce_buf, 0xDEADBEEF, .little);
-    try frame_mod.writeFrame(stream, .{ .opcode = .ping, .corr_id = 7, .body = &nonce_buf });
+    try sendFrame(stream, .{ .opcode = .ping, .corr_id = 7, .body = &nonce_buf });
 
     const r2 = try readFrame(stream, alloc);
     defer alloc.free(r2.body_owned);
@@ -115,8 +145,8 @@ test "server: bad auth token closes conn" {
     var env = try TestEnv.start(alloc, dir, .{ .producer_token = "secret" });
     defer env.stop();
 
-    const addr = try std.net.Address.parseIp("127.0.0.1", env.port);
-    var stream = try std.net.tcpConnectToAddress(addr);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", env.port);
+    var stream = try TestConn.connect(addr);
     defer stream.close();
 
     try sendHello(stream, alloc, .producer, "wrong", 1);
@@ -135,8 +165,8 @@ test "server: e2e push" {
     var env = try TestEnv.start(alloc, dir, .{});
     defer env.stop();
 
-    const addr = try std.net.Address.parseIp("127.0.0.1", env.port);
-    var stream = try std.net.tcpConnectToAddress(addr);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", env.port);
+    var stream = try TestConn.connect(addr);
     defer stream.close();
 
     try sendHello(stream, alloc, .producer, "", 1);
@@ -150,7 +180,7 @@ test "server: e2e push" {
     try pw.begin();
     try pw.putString(.queue, "emails");
     try pw.putBytes(.payload, "hello world");
-    try frame_mod.writeFrame(stream, .{ .opcode = .push, .corr_id = 5, .body = pw.finish() });
+    try sendFrame(stream, .{ .opcode = .push, .corr_id = 5, .body = pw.finish() });
 
     const push_resp = try readFrame(stream, alloc);
     defer alloc.free(push_resp.body_owned);
@@ -181,10 +211,10 @@ test "server: subscribe + push delivers to consumer" {
     var env = try TestEnv.start(alloc, dir, .{});
     defer env.stop();
 
-    const addr = try std.net.Address.parseIp("127.0.0.1", env.port);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", env.port);
 
     // Consumer
-    var consumer = try std.net.tcpConnectToAddress(addr);
+    var consumer = try TestConn.connect(addr);
     defer consumer.close();
     try sendHello(consumer, alloc, .consumer, "", 1);
     const c_hello = try readFrame(consumer, alloc);
@@ -197,13 +227,13 @@ test "server: subscribe + push delivers to consumer" {
     try sw.begin();
     try sw.putString(.queue, "q");
     try sw.putU16(.concurrency, 10);
-    try frame_mod.writeFrame(consumer, .{ .opcode = .subscribe, .corr_id = 2, .body = sw.finish() });
+    try sendFrame(consumer, .{ .opcode = .subscribe, .corr_id = 2, .body = sw.finish() });
     const sub_ok = try readFrame(consumer, alloc);
     defer alloc.free(sub_ok.body_owned);
     try testing.expectEqual(protocol.Opcode.subscribe_ok, sub_ok.f.opcode);
 
     // Producer (separate conn)
-    var producer = try std.net.tcpConnectToAddress(addr);
+    var producer = try TestConn.connect(addr);
     defer producer.close();
     try sendHello(producer, alloc, .producer, "", 1);
     const p_hello = try readFrame(producer, alloc);
@@ -214,7 +244,7 @@ test "server: subscribe + push delivers to consumer" {
     try pw.begin();
     try pw.putString(.queue, "q");
     try pw.putBytes(.payload, "ping");
-    try frame_mod.writeFrame(producer, .{ .opcode = .push, .corr_id = 9, .body = pw.finish() });
+    try sendFrame(producer, .{ .opcode = .push, .corr_id = 9, .body = pw.finish() });
     const push_resp = try readFrame(producer, alloc);
     defer alloc.free(push_resp.body_owned);
     try testing.expectEqual(protocol.Opcode.push_ok, push_resp.f.opcode);
@@ -243,7 +273,7 @@ test "server: subscribe + push delivers to consumer" {
     defer aw.deinit();
     try aw.begin();
     try aw.putU64(.job_id, job_id);
-    try frame_mod.writeFrame(consumer, .{ .opcode = .ack, .corr_id = 3, .body = aw.finish() });
+    try sendFrame(consumer, .{ .opcode = .ack, .corr_id = 3, .body = aw.finish() });
     const ack_resp = try readFrame(consumer, alloc);
     defer alloc.free(ack_resp.body_owned);
     try testing.expectEqual(protocol.Opcode.ack_ok, ack_resp.f.opcode);
@@ -262,10 +292,10 @@ test "server: disconnect reclaims in-flight job" {
     var env = try TestEnv.start(alloc, dir, .{});
     defer env.stop();
 
-    const addr = try std.net.Address.parseIp("127.0.0.1", env.port);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", env.port);
 
     // Push first (no consumer yet)
-    var producer = try std.net.tcpConnectToAddress(addr);
+    var producer = try TestConn.connect(addr);
     defer producer.close();
     try sendHello(producer, alloc, .producer, "", 1);
     const ph = try readFrame(producer, alloc);
@@ -275,13 +305,13 @@ test "server: disconnect reclaims in-flight job" {
     try pw.begin();
     try pw.putString(.queue, "q2");
     try pw.putBytes(.payload, "x");
-    try frame_mod.writeFrame(producer, .{ .opcode = .push, .corr_id = 1, .body = pw.finish() });
+    try sendFrame(producer, .{ .opcode = .push, .corr_id = 1, .body = pw.finish() });
     const push_resp = try readFrame(producer, alloc);
     defer alloc.free(push_resp.body_owned);
 
     // Consumer 1 subscribes, gets DELIVER, then disconnects without ACK
     {
-        var c1 = try std.net.tcpConnectToAddress(addr);
+        var c1 = try TestConn.connect(addr);
         try sendHello(c1, alloc, .consumer, "", 1);
         const ch = try readFrame(c1, alloc);
         defer alloc.free(ch.body_owned);
@@ -291,7 +321,7 @@ test "server: disconnect reclaims in-flight job" {
         try sw.begin();
         try sw.putString(.queue, "q2");
         try sw.putU16(.concurrency, 1);
-        try frame_mod.writeFrame(c1, .{ .opcode = .subscribe, .corr_id = 2, .body = sw.finish() });
+        try sendFrame(c1, .{ .opcode = .subscribe, .corr_id = 2, .body = sw.finish() });
         const sub_ok = try readFrame(c1, alloc);
         defer alloc.free(sub_ok.body_owned);
 
@@ -302,10 +332,10 @@ test "server: disconnect reclaims in-flight job" {
         c1.close();
     }
     // Give server thread time to detect close + reclaim
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    @import("testutil.zig").sleepMs(50);
 
     // Consumer 2 subscribes, gets same job re-delivered
-    var c2 = try std.net.tcpConnectToAddress(addr);
+    var c2 = try TestConn.connect(addr);
     defer c2.close();
     try sendHello(c2, alloc, .consumer, "", 1);
     const ch2 = try readFrame(c2, alloc);
@@ -316,7 +346,7 @@ test "server: disconnect reclaims in-flight job" {
     try sw2.begin();
     try sw2.putString(.queue, "q2");
     try sw2.putU16(.concurrency, 1);
-    try frame_mod.writeFrame(c2, .{ .opcode = .subscribe, .corr_id = 2, .body = sw2.finish() });
+    try sendFrame(c2, .{ .opcode = .subscribe, .corr_id = 2, .body = sw2.finish() });
     const sub_ok2 = try readFrame(c2, alloc);
     defer alloc.free(sub_ok2.body_owned);
 
@@ -336,7 +366,7 @@ test "server: disconnect reclaims in-flight job" {
     defer aw.deinit();
     try aw.begin();
     try aw.putU64(.job_id, jid);
-    try frame_mod.writeFrame(c2, .{ .opcode = .ack, .corr_id = 3, .body = aw.finish() });
+    try sendFrame(c2, .{ .opcode = .ack, .corr_id = 3, .body = aw.finish() });
     const ack_resp = try readFrame(c2, alloc);
     defer alloc.free(ack_resp.body_owned);
     try testing.expectEqual(protocol.Opcode.ack_ok, ack_resp.f.opcode);
@@ -351,12 +381,12 @@ test "server: op before hello rejected" {
     var env = try TestEnv.start(alloc, dir, .{});
     defer env.stop();
 
-    const addr = try std.net.Address.parseIp("127.0.0.1", env.port);
-    var stream = try std.net.tcpConnectToAddress(addr);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", env.port);
+    var stream = try TestConn.connect(addr);
     defer stream.close();
 
     // Send subscribe before HELLO
-    try frame_mod.writeFrame(stream, .{ .opcode = .subscribe, .corr_id = 99 });
+    try sendFrame(stream, .{ .opcode = .subscribe, .corr_id = 99 });
 
     const r = try readFrame(stream, alloc);
     defer alloc.free(r.body_owned);

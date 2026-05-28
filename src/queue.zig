@@ -1,4 +1,5 @@
 const std = @import("std");
+const clock = @import("clock.zig");
 const job_mod = @import("job.zig");
 const consumer_mod = @import("consumer.zig");
 const Job = job_mod.Job;
@@ -183,7 +184,7 @@ pub const Queue = struct {
     rr_cursor: usize = 0,
     paused: bool = false,
     draining: bool = false,
-    mu: std.Thread.Mutex = .{},
+    mu: std.Io.Mutex = .init,
     dlq: DlqRing,
     cfg: QueueConfig = .{},
     bucket: TokenBucket = .{ .rate_per_sec = 0, .burst = 0, .tokens = 0, .last_refill_ms = 0 },
@@ -201,12 +202,12 @@ pub const Queue = struct {
             .alloc = alloc,
             .name = owned_name,
             .wait_nodes = std.AutoHashMap(JobId, *WaitNode).init(alloc),
-            .delayed = DelayedHeap.init(alloc, {}),
-            .priority = PriorityHeap.init(alloc, {}),
+            .delayed = .empty,
+            .priority = .empty,
             .active = std.AutoHashMap(JobId, ActiveLease).init(alloc),
             .dlq = try DlqRing.init(alloc, @intCast(if (cfg.dlq_cap == 0) default_dlq_cap else cfg.dlq_cap)),
             .cfg = cfg,
-            .bucket = TokenBucket.init(cfg.rate_per_sec, cfg.rate_burst, std.time.milliTimestamp()),
+            .bucket = TokenBucket.init(cfg.rate_per_sec, cfg.rate_burst, clock.nowMs()),
             .idempo = std.StringHashMap(IdempotencyEntry).init(alloc),
         };
         return self;
@@ -217,8 +218,8 @@ pub const Queue = struct {
         var it = self.wait_nodes.valueIterator();
         while (it.next()) |node_ptr| self.alloc.destroy(node_ptr.*);
         self.wait_nodes.deinit();
-        self.delayed.deinit();
-        self.priority.deinit();
+        self.delayed.deinit(self.alloc);
+        self.priority.deinit(self.alloc);
         self.active.deinit();
         self.subscribers.deinit(self.alloc);
         self.dlq.deinit();

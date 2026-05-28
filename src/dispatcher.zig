@@ -18,8 +18,8 @@ pub const Dispatcher = struct {
     alloc: std.mem.Allocator,
     engine: *Engine,
     pending: std.StringHashMap(void), // set of queue names needing work
-    mu: std.Thread.Mutex = .{},
-    cv: std.Thread.Condition = .{},
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
     thread: ?std.Thread = null,
     shutdown: std.atomic.Value(bool) = .init(false),
 
@@ -35,34 +35,37 @@ pub const Dispatcher = struct {
     }
 
     pub fn stop(self: *Dispatcher) void {
+        const io = self.engine.wal.io;
         self.shutdown.store(true, .release);
-        self.mu.lock();
-        self.cv.signal();
-        self.mu.unlock();
+        self.mu.lockUncancelable(io);
+        self.cv.signal(io);
+        self.mu.unlock(io);
         if (self.thread) |t| t.join();
         self.pending.deinit();
         self.alloc.destroy(self);
     }
 
     pub fn kick(self: *Dispatcher, queue_name: []const u8) void {
-        self.mu.lock();
-        defer self.mu.unlock();
+        const io = self.engine.wal.io;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
         // Caller's storage lifetime: queue_name slice must outlive entry. We use
         // the Queue's own .name slice as the key (stable).
         _ = self.pending.put(queue_name, {}) catch return;
-        self.cv.signal();
+        self.cv.signal(io);
     }
 
     fn loop(self: *Dispatcher) void {
+        const io = self.engine.wal.io;
         var batch: std.ArrayList([]const u8) = .empty;
         defer batch.deinit(self.alloc);
         while (true) {
-            self.mu.lock();
+            self.mu.lockUncancelable(io);
             while (self.pending.count() == 0 and !self.shutdown.load(.acquire)) {
-                self.cv.wait(&self.mu);
+                self.cv.waitUncancelable(io, &self.mu);
             }
             if (self.shutdown.load(.acquire) and self.pending.count() == 0) {
-                self.mu.unlock();
+                self.mu.unlock(io);
                 return;
             }
             // Drain
@@ -70,7 +73,7 @@ pub const Dispatcher = struct {
             var it = self.pending.keyIterator();
             while (it.next()) |k| batch.append(self.alloc, k.*) catch {};
             self.pending.clearRetainingCapacity();
-            self.mu.unlock();
+            self.mu.unlock(io);
 
             for (batch.items) |qname| {
                 self.tryDispatch(qname) catch |e| {
@@ -99,10 +102,10 @@ pub const Dispatcher = struct {
                 }
             }
             // Step 1: pick a consumer with capacity (under engine lock so subscribers list stable)
-            self.engine.global_mu.lock();
+            self.engine.global_mu.lockUncancelable(self.engine.wal.io);
             const subs = q.subscribers.items;
             if (subs.len == 0) {
-                self.engine.global_mu.unlock();
+                self.engine.global_mu.unlock(self.engine.wal.io);
                 return;
             }
 
@@ -118,13 +121,13 @@ pub const Dispatcher = struct {
                 }
             }
             if (picked == null) {
-                self.engine.global_mu.unlock();
+                self.engine.global_mu.unlock(self.engine.wal.io);
                 return;
             }
             const handle = picked.?;
             // Optimistically reserve a slot before releasing lock
             _ = handle.in_flight.fetchAdd(1, .acq_rel);
-            self.engine.global_mu.unlock();
+            self.engine.global_mu.unlock(self.engine.wal.io);
 
             // Step 2: claim next job
             const job_id_opt = self.engine.claimNext(queue_name, handle.conn_id) catch |e| {

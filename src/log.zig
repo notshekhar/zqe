@@ -22,7 +22,6 @@ pub const Level = enum(u8) {
 };
 
 var min_level: Level = .info;
-var mu: std.Thread.Mutex = .{};
 
 pub fn setLevel(l: Level) void {
     min_level = l;
@@ -30,15 +29,10 @@ pub fn setLevel(l: Level) void {
 
 pub fn log(comptime level: Level, comptime fmt: []const u8, args: anytype) void {
     if (@intFromEnum(level) < @intFromEnum(min_level)) return;
-    mu.lock();
-    defer mu.unlock();
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr = std.fs.File.stderr().writer(&stderr_buf);
-    const w = &stderr.interface;
-    w.print("{{\"ts\":{d},\"level\":\"{s}\",\"msg\":\"", .{ clock.nowMs(), level.str() }) catch return;
-    w.print(fmt, args) catch return;
-    w.print("\"}}\n", .{}) catch return;
-    w.flush() catch return;
+    // std.debug.print locks stderr internally; no io handle required (Zig 0.16).
+    std.debug.print("{{\"ts\":{d},\"level\":\"{s}\",\"msg\":\"", .{ clock.nowMs(), level.str() });
+    std.debug.print(fmt, args);
+    std.debug.print("\"}}\n", .{});
 }
 
 pub inline fn trace(comptime fmt: []const u8, args: anytype) void {

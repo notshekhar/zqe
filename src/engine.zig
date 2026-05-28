@@ -61,7 +61,7 @@ pub const Engine = struct {
     queues: std.StringHashMap(*Queue),
     next_id: std.atomic.Value(u64),
     next_seq: std.atomic.Value(u64),
-    global_mu: std.Thread.Mutex = .{},
+    global_mu: std.Io.Mutex = .init,
     kick_ctx: ?*anyopaque = null,
     kick_fn: ?KickFn = null,
 
@@ -115,8 +115,8 @@ pub const Engine = struct {
     /// Add a subscriber to a queue. Owner of handle keeps responsibility for
     /// freeing it after `unsubscribe` (engine never frees).
     pub fn subscribe(self: *Engine, queue_name: []const u8, handle: *ConsumerHandle) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         const q = try self.getOrCreateQueue(queue_name);
         try q.addSubscriber(handle);
         self.kickQueue(q.name);
@@ -124,16 +124,16 @@ pub const Engine = struct {
 
     /// Remove a subscriber. Returns the handle (caller frees).
     pub fn unsubscribe(self: *Engine, queue_name: []const u8, conn_id: ConnId) ?*ConsumerHandle {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         const q = self.queues.get(queue_name) orelse return null;
         return q.removeSubscriberByConn(conn_id);
     }
 
     /// Reclaim a single active job (e.g., delivery failed). Re-queues it.
     pub fn reclaimJob(self: *Engine, job_id: JobId) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         const job = self.jobs.get(job_id) orelse return;
         const q = self.queues.get(job.queue) orelse return;
         _ = q.active.remove(job_id);
@@ -147,7 +147,7 @@ pub const Engine = struct {
         _ = try self.wal.append(.fail, w.finish());
         if (job.priority != 0) {
             job.state = .priority;
-            try q.priority.add(job);
+            try q.priority.push(self.alloc, job);
         } else {
             job.state = .waiting;
             try q.indexWaiting(job);
@@ -157,8 +157,8 @@ pub const Engine = struct {
 
     /// Reclaim all active leases owned by a conn (e.g., disconnect).
     pub fn reclaimConn(self: *Engine, conn_id: ConnId) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         var qit = self.queues.valueIterator();
         while (qit.next()) |qp| {
             const q = qp.*;
@@ -181,7 +181,7 @@ pub const Engine = struct {
                 _ = try self.wal.append(.fail, w.finish());
                 if (job.priority != 0) {
                     job.state = .priority;
-                    try q.priority.add(job);
+                    try q.priority.push(self.alloc, job);
                 } else {
                     job.state = .waiting;
                     try q.indexWaiting(job);
@@ -195,8 +195,8 @@ pub const Engine = struct {
 
     /// Create a queue with custom config. Idempotent on existing queues (no overwrite).
     pub fn createQueue(self: *Engine, name: []const u8, cfg: queue_mod.QueueConfig) !*Queue {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         if (self.queues.get(name)) |q| return q;
         const q = try Queue.initWithConfig(self.alloc, name, cfg);
         try self.queues.put(q.name, q);
@@ -206,31 +206,31 @@ pub const Engine = struct {
     /// Push a new job. Writes WAL, then applies to memory. Honors queue limits.
     pub fn push(self: *Engine, opts: PushOpts) !JobId {
         // Pre-flight checks under lock
-        self.global_mu.lock();
+        self.global_mu.lockUncancelable(self.wal.io);
         const existing_q = self.queues.get(opts.queue);
         if (existing_q) |q| {
             if (q.draining) {
-                self.global_mu.unlock();
+                self.global_mu.unlock(self.wal.io);
                 return error.QueueDraining;
             }
             if (q.cfg.max_payload_bytes > 0 and opts.payload.len > q.cfg.max_payload_bytes) {
-                self.global_mu.unlock();
+                self.global_mu.unlock(self.wal.io);
                 return error.PayloadTooLarge;
             }
             if (q.cfg.max_depth > 0 and q.pendingDepth() >= q.cfg.max_depth) {
-                self.global_mu.unlock();
+                self.global_mu.unlock(self.wal.io);
                 return error.QueueFull;
             }
             // Idempotency: dedupe within TTL
             if (opts.idempotency_key) |key| {
                 purgeExpiredIdempo(q);
                 if (q.idempo.get(key)) |entry| {
-                    self.global_mu.unlock();
+                    self.global_mu.unlock(self.wal.io);
                     return entry.job_id;
                 }
             }
         }
-        self.global_mu.unlock();
+        self.global_mu.unlock(self.wal.io);
 
         const id = self.next_id.fetchAdd(1, .monotonic);
         const seq = self.next_seq.fetchAdd(1, .monotonic);
@@ -262,8 +262,8 @@ pub const Engine = struct {
 
         // Record idempotency key (under lock — getQueue is already created in applyPush)
         if (opts.idempotency_key) |key| {
-            self.global_mu.lock();
-            defer self.global_mu.unlock();
+            self.global_mu.lockUncancelable(self.wal.io);
+            defer self.global_mu.unlock(self.wal.io);
             if (self.queues.get(opts.queue)) |q| {
                 const dup = self.alloc.dupe(u8, key) catch null;
                 if (dup) |k| {
@@ -297,12 +297,12 @@ pub const Engine = struct {
     /// Returns the job ID claimed, or null if no work available.
     pub fn claimNext(self: *Engine, queue_name: []const u8, conn_id: ConnId) !?JobId {
         const q = self.queues.get(queue_name) orelse return error.QueueNotFound;
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
 
         // Priority heap first
         var j: ?*Job = null;
-        if (q.priority.removeOrNull()) |top| {
+        if (q.priority.pop()) |top| {
             j = top;
         } else if (q.popWaiting()) |waiting_j| {
             j = waiting_j;
@@ -333,8 +333,8 @@ pub const Engine = struct {
     }
 
     pub fn ack(self: *Engine, job_id: JobId, conn_id: ConnId) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
 
         const job = self.jobs.get(job_id) orelse return error.JobNotFound;
         const q = self.queues.get(job.queue) orelse return error.QueueNotFound;
@@ -365,8 +365,8 @@ pub const Engine = struct {
     /// Fail a job. If retry=true and attempts < max → re-queue as delayed with backoff.
     /// Else move to DLQ (final).
     pub fn fail(self: *Engine, job_id: JobId, conn_id: ConnId, retry: bool, err_msg: []const u8) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
 
         const job = self.jobs.get(job_id) orelse return error.JobNotFound;
         const q = self.queues.get(job.queue) orelse return error.QueueNotFound;
@@ -395,7 +395,7 @@ pub const Engine = struct {
         if (retry_at) |ra| {
             job.state = .delayed;
             job.process_at = ra;
-            try q.delayed.add(job);
+            try q.delayed.push(self.alloc, job);
         } else {
             try self.moveToDlqLocked(q, job, err_msg);
         }
@@ -431,8 +431,8 @@ pub const Engine = struct {
     /// Promote any delayed jobs whose process_at ≤ now to ready (waiting or priority).
     pub fn promoteReady(self: *Engine, queue_name: []const u8) !usize {
         const q = self.queues.get(queue_name) orelse return error.QueueNotFound;
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         return try self.promoteReadyLocked(q);
     }
 
@@ -441,7 +441,7 @@ pub const Engine = struct {
         var n: usize = 0;
         while (q.delayed.peek()) |top| {
             if (top.process_at > now) break;
-            const j = q.delayed.remove();
+            const j = q.delayed.pop().?;
 
             var w = codec.Writer.init(self.alloc);
             defer w.deinit();
@@ -451,7 +451,7 @@ pub const Engine = struct {
 
             if (j.priority != 0) {
                 j.state = .priority;
-                try q.priority.add(j);
+                try q.priority.push(self.alloc, j);
             } else {
                 j.state = .waiting;
                 try q.indexWaiting(j);
@@ -463,8 +463,8 @@ pub const Engine = struct {
     }
 
     pub fn extend(self: *Engine, job_id: JobId, conn_id: ConnId, additional_ms: u32) !i64 {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
 
         const q_name = (self.jobs.get(job_id) orelse return error.JobNotFound).queue;
         const q = self.queues.get(q_name) orelse return error.QueueNotFound;
@@ -489,8 +489,8 @@ pub const Engine = struct {
     /// Reclaim any active leases whose expiry passed. Returns count reclaimed.
     pub fn reclaimExpired(self: *Engine, queue_name: []const u8) !usize {
         const q = self.queues.get(queue_name) orelse return error.QueueNotFound;
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
 
         const now = clock.nowMs();
         var expired = std.ArrayList(JobId).empty;
@@ -530,7 +530,7 @@ pub const Engine = struct {
             if (retry_at) |ra| {
                 job.state = .delayed;
                 job.process_at = ra;
-                try q.delayed.add(job);
+                try q.delayed.push(self.alloc, job);
             } else {
                 try self.moveToDlqLocked(q, job, "lease_expired");
             }
@@ -616,8 +616,8 @@ pub const Engine = struct {
         const q = try self.getOrCreateQueue(job.queue);
         switch (job.state) {
             .waiting => try q.indexWaiting(job),
-            .priority => try q.priority.add(job),
-            .delayed => try q.delayed.add(job),
+            .priority => try q.priority.push(self.alloc, job),
+            .delayed => try q.delayed.push(self.alloc, job),
             else => {},
         }
 
@@ -635,22 +635,22 @@ pub const Engine = struct {
     }
 
     fn removeFromPriority(self: *Engine, q: *Queue, id: JobId) !void {
-        var rebuild = queue_mod.PriorityHeap.init(self.alloc, {});
-        while (q.priority.removeOrNull()) |x| {
+        var rebuild: queue_mod.PriorityHeap = .empty;
+        while (q.priority.pop()) |x| {
             if (x.id == id) continue;
-            try rebuild.add(x);
+            try rebuild.push(self.alloc, x);
         }
-        q.priority.deinit();
+        q.priority.deinit(self.alloc);
         q.priority = rebuild;
     }
 
     fn removeFromDelayed(self: *Engine, q: *Queue, id: JobId) !void {
-        var rebuild = queue_mod.DelayedHeap.init(self.alloc, {});
-        while (q.delayed.removeOrNull()) |x| {
+        var rebuild: queue_mod.DelayedHeap = .empty;
+        while (q.delayed.pop()) |x| {
             if (x.id == id) continue;
-            try rebuild.add(x);
+            try rebuild.push(self.alloc, x);
         }
-        q.delayed.deinit();
+        q.delayed.deinit(self.alloc);
         q.delayed = rebuild;
     }
 
@@ -738,7 +738,7 @@ pub const Engine = struct {
         if (retry_at) |ra| {
             job.state = .delayed;
             job.process_at = ra;
-            try q.delayed.add(job);
+            try q.delayed.push(self.alloc, job);
         } else {
             job.state = .failed;
         }
@@ -756,7 +756,7 @@ pub const Engine = struct {
 
         if (job.priority != 0) {
             job.state = .priority;
-            try q.priority.add(job);
+            try q.priority.push(self.alloc, job);
         } else {
             job.state = .waiting;
             try q.indexWaiting(job);
@@ -785,7 +785,7 @@ pub const Engine = struct {
         var snapshot_lsn: u64 = 0;
 
         // 1. Try to load snapshot via manifest
-        if (manifest_mod.read(self.alloc, self.wal.dir)) |m| {
+        if (manifest_mod.read(self.alloc, self.wal.io, self.wal.dir)) |m| {
             defer self.alloc.free(m.snap_name);
             snapshot_lsn = m.snapshot_lsn;
             try self.loadSnapshot(m.snap_name);
@@ -798,12 +798,12 @@ pub const Engine = struct {
         }
 
         // 2. Replay WAL records with lsn > snapshot_lsn
-        var segs = try @import("wal/segment.zig").listSegments(self.alloc, self.wal.dir);
+        var segs = try @import("wal/segment.zig").listSegments(self.alloc, self.wal.io, self.wal.dir);
         defer segs.deinit(self.alloc);
 
         var applied: usize = 0;
         for (segs.items) |num| {
-            var it = try wal_mod.Iterator.openSegment(self.alloc, self.wal.dir, num);
+            var it = try wal_mod.Iterator.openSegment(self.alloc, self.wal.io, self.wal.dir, num);
             defer it.close();
             while (try it.next()) |item| {
                 if (item.lsn <= snapshot_lsn) continue;
@@ -827,7 +827,7 @@ pub const Engine = struct {
                 // re-index to original ready state
                 if (j.priority != 0) {
                     j.state = .priority;
-                    try q.priority.add(j);
+                    try q.priority.push(self.alloc, j);
                 } else {
                     j.state = .waiting;
                     try q.indexWaiting(j);
@@ -837,7 +837,7 @@ pub const Engine = struct {
     }
 
     fn loadSnapshot(self: *Engine, name: []const u8) !void {
-        var r = try snapshot_mod.Reader.open(self.alloc, self.wal.dir, name);
+        var r = try snapshot_mod.Reader.open(self.alloc, self.wal.io, self.wal.dir, name);
         defer r.close();
 
         while (try r.next()) |body| {
@@ -925,8 +925,8 @@ pub const Engine = struct {
         const q = try self.getOrCreateQueue(job.queue);
         switch (state) {
             .waiting => try q.indexWaiting(job),
-            .priority => try q.priority.add(job),
-            .delayed => try q.delayed.add(job),
+            .priority => try q.priority.push(self.alloc, job),
+            .delayed => try q.delayed.push(self.alloc, job),
             .active => try q.indexWaiting(job), // reclaim on boot
             .failed => {},
         }
@@ -959,14 +959,14 @@ pub const Engine = struct {
         try w.putU64(.job_id, cutoff);
         _ = try self.wal.append(.snap_begin, w.finish());
 
-        self.global_mu.lock();
+        self.global_mu.lockUncancelable(self.wal.io);
         // Pick snapshot_lsn = latest committed at this moment
         const snap_lsn = self.wal.committedLsn();
 
         var name_buf: [64]u8 = undefined;
         const tmp_name = try std.fmt.bufPrint(&name_buf, "snap-{d:0>16}.tmp", .{snap_lsn});
 
-        var sw = try snapshot_mod.Writer.create(self.alloc, self.wal.dir, tmp_name, snap_lsn);
+        var sw = try snapshot_mod.Writer.create(self.alloc, self.wal.io, self.wal.dir, tmp_name, snap_lsn);
         errdefer sw.deinit();
 
         var jit = self.jobs.valueIterator();
@@ -983,14 +983,14 @@ pub const Engine = struct {
         // Re-derive tmp_name (separate buf since name_buf was used)
         var tmp_buf: [64]u8 = undefined;
         const tmp_final = try std.fmt.bufPrint(&tmp_buf, "snap-{d:0>16}.tmp", .{snap_lsn});
-        try self.wal.dir.rename(tmp_final, final_name);
+        try self.wal.dir.rename(tmp_final, self.wal.dir, final_name, self.wal.io);
 
-        try manifest_mod.write(self.alloc, self.wal.dir, .{
+        try manifest_mod.write(self.alloc, self.wal.io, self.wal.dir, .{
             .snapshot_lsn = snap_lsn,
             .created_at = clock.nowMs(),
             .snap_name = final_name,
         });
-        self.global_mu.unlock();
+        self.global_mu.unlock(self.wal.io);
 
         // SNAP_END marker
         var w2 = codec.Writer.init(self.alloc);
@@ -1021,8 +1021,8 @@ pub const Engine = struct {
     // ── Stats helpers ─────────────────────────────────────────────────────────
 
     pub fn pauseQueue(self: *Engine, name: []const u8) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         const q = self.queues.get(name) orelse return error.QueueNotFound;
         q.paused = true;
         var w = codec.Writer.init(self.alloc);
@@ -1034,8 +1034,8 @@ pub const Engine = struct {
     }
 
     pub fn resumeQueue(self: *Engine, name: []const u8) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         const q = self.queues.get(name) orelse return error.QueueNotFound;
         q.paused = false;
         q.draining = false;
@@ -1050,8 +1050,8 @@ pub const Engine = struct {
 
     /// Drain: stop accepting PUSH, but keep dispatching until empty.
     pub fn drainQueue(self: *Engine, name: []const u8) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         const q = self.queues.get(name) orelse return error.QueueNotFound;
         q.draining = true;
         log.info("queue {s} draining", .{name});
@@ -1059,8 +1059,8 @@ pub const Engine = struct {
 
     /// Purge waiting/delayed/priority (NOT active). Returns count removed.
     pub fn purgeQueue(self: *Engine, name: []const u8) !usize {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         const q = self.queues.get(name) orelse return error.QueueNotFound;
 
         var w = codec.Writer.init(self.alloc);
@@ -1078,14 +1078,14 @@ pub const Engine = struct {
             self.alloc.destroy(job);
         }
         // drain priority heap
-        while (q.priority.removeOrNull()) |job| {
+        while (q.priority.pop()) |job| {
             removed += 1;
             _ = self.jobs.remove(job.id);
             job.deinit();
             self.alloc.destroy(job);
         }
         // drain delayed heap
-        while (q.delayed.removeOrNull()) |job| {
+        while (q.delayed.pop()) |job| {
             removed += 1;
             _ = self.jobs.remove(job.id);
             job.deinit();
@@ -1109,8 +1109,8 @@ pub const Engine = struct {
 
     /// Caller must NOT hold global_mu. Returns snapshot of stats per queue.
     pub fn collectStats(self: *Engine, out: *std.ArrayList(QueueStats)) !void {
-        self.global_mu.lock();
-        defer self.global_mu.unlock();
+        self.global_mu.lockUncancelable(self.wal.io);
+        defer self.global_mu.unlock(self.wal.io);
         var it = self.queues.valueIterator();
         while (it.next()) |qp| {
             const q = qp.*;

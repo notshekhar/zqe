@@ -5,11 +5,11 @@ const engine_mod = @import("engine.zig");
 const server_mod = @import("server.zig");
 
 fn tmpDirPath(buf: []u8) ![]const u8 {
-    const v = std.crypto.random.int(u64);
+    const v = @import("testutil.zig").uniqueId();
     return std.fmt.bufPrint(buf, "/tmp/zqe-test-{x:0>16}", .{v});
 }
 fn removeTree(p: []const u8) void {
-    std.fs.cwd().deleteTree(p) catch {};
+    @import("testutil.zig").rmTree(p);
 }
 
 test "pause stops dispatch; resume kicks" {
@@ -18,7 +18,7 @@ test "pause stops dispatch; resume kicks" {
     const dir = try tmpDirPath(&pb);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{ .queue = "q", .payload = "x" });
@@ -41,7 +41,7 @@ test "drain blocks push, dispatch continues" {
     const dir = try tmpDirPath(&pb);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{ .queue = "q", .payload = "x" });
@@ -69,7 +69,7 @@ test "purge removes ready + delayed + priority, leaves active" {
     const dir = try tmpDirPath(&pb);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{ .queue = "q", .payload = "a" });
@@ -96,7 +96,7 @@ test "metrics endpoint returns prometheus text" {
     const dir = try tmpDirPath(&pb);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
     _ = try eng.push(.{ .queue = "q1", .payload = "x" });
     _ = try eng.push(.{ .queue = "q2", .payload = "y", .priority = 1 });
@@ -113,15 +113,22 @@ test "metrics endpoint returns prometheus text" {
     const mport = srv.boundMetricsPort();
     try testing.expect(mport > 0);
 
-    const addr = try std.net.Address.parseIp("127.0.0.1", mport);
-    var stream = try std.net.tcpConnectToAddress(addr);
-    defer stream.close();
-    try stream.writeAll("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
+    const io = @import("testutil.zig").io();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", mport);
+    var stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
 
+    var wbuf: [1024]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    try sw.interface.writeAll("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
+    try sw.interface.flush();
+
+    var rbuf: [8192]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
     var buf: [8192]u8 = undefined;
     var total: usize = 0;
     while (total < buf.len) {
-        const n = stream.read(buf[total..]) catch break;
+        const n = sr.interface.readSliceShort(buf[total..]) catch break;
         if (n == 0) break;
         total += n;
         if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |hdr_end| {

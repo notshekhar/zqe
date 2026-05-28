@@ -5,12 +5,12 @@ const record = @import("record.zig");
 const segment = @import("segment.zig");
 
 fn tmpDirPath(buf: []u8) ![]const u8 {
-    const v = std.crypto.random.int(u64);
+    const v = @import("../testutil.zig").uniqueId();
     return std.fmt.bufPrint(buf, "/tmp/zqe-test-{x:0>16}", .{v});
 }
 
 fn removeTree(path: []const u8) void {
-    std.fs.cwd().deleteTree(path) catch {};
+    @import("../testutil.zig").rmTree(path);
 }
 
 test "wal append + replay round-trip" {
@@ -19,7 +19,7 @@ test "wal append + replay round-trip" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var w = try wal.Wal.open(alloc, .{
+    var w = try wal.Wal.open(alloc, @import("../testutil.zig").io(), .{
         .dir_path = dir,
         .segment_max_size = 1024 * 1024,
         .fsync_mode = .always,
@@ -36,13 +36,14 @@ test "wal append + replay round-trip" {
     w.close();
 
     // Replay
-    var data_dir = try std.fs.cwd().openDir(dir, .{ .iterate = true });
-    defer data_dir.close();
-    var segs = try segment.listSegments(alloc, data_dir);
+    const tio = @import("../testutil.zig").io();
+    var data_dir = try std.Io.Dir.cwd().openDir(tio, dir, .{ .iterate = true });
+    defer data_dir.close(tio);
+    var segs = try segment.listSegments(alloc, tio, data_dir);
     defer segs.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), segs.items.len);
 
-    var it = try wal.Iterator.openSegment(alloc, data_dir, segs.items[0]);
+    var it = try wal.Iterator.openSegment(alloc, tio, data_dir, segs.items[0]);
     defer it.close();
 
     const r1 = (try it.next()).?;
@@ -68,12 +69,12 @@ test "wal lsn continues after reopen" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var w1 = try wal.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var w1 = try wal.Wal.open(alloc, @import("../testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     _ = try w1.append(.push, "a");
     _ = try w1.append(.push, "b");
     w1.close();
 
-    var w2 = try wal.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var w2 = try wal.Wal.open(alloc, @import("../testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     const lsn = try w2.append(.push, "c");
     try testing.expectEqual(@as(u64, 3), lsn);
     w2.close();
@@ -85,26 +86,26 @@ test "wal torn-write detection on iterator" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var w = try wal.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var w = try wal.Wal.open(alloc, @import("../testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     _ = try w.append(.push, "first");
     _ = try w.append(.push, "second");
     w.close();
 
     // Corrupt last byte
-    var data_dir = try std.fs.cwd().openDir(dir, .{ .iterate = true });
-    defer data_dir.close();
-    var segs = try segment.listSegments(alloc, data_dir);
+    const tio = @import("../testutil.zig").io();
+    var data_dir = try std.Io.Dir.cwd().openDir(tio, dir, .{ .iterate = true });
+    defer data_dir.close(tio);
+    var segs = try segment.listSegments(alloc, tio, data_dir);
     defer segs.deinit(alloc);
 
     var name_buf: [32]u8 = undefined;
     const name = try std.fmt.bufPrint(&name_buf, "{d:0>8}.log", .{segs.items[0]});
-    const f = try data_dir.openFile(name, .{ .mode = .read_write });
-    defer f.close();
-    const end = try f.getEndPos();
-    try f.seekTo(end - 1);
-    try f.writeAll(&[_]u8{0xFF});
+    const f = try data_dir.openFile(tio, name, .{ .mode = .read_write });
+    defer f.close(tio);
+    const end = try f.length(tio);
+    try f.writePositionalAll(tio, &[_]u8{0xFF}, end - 1);
 
-    var it = try wal.Iterator.openSegment(alloc, data_dir, segs.items[0]);
+    var it = try wal.Iterator.openSegment(alloc, tio, data_dir, segs.items[0]);
     defer it.close();
     const r1 = (try it.next()).?;
     try testing.expectEqualStrings("first", r1.body);
@@ -118,7 +119,7 @@ test "wal concurrent appends preserve all records" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var w = try wal.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .interval, .fsync_batch_window_us = 100 });
+    var w = try wal.Wal.open(alloc, @import("../testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .interval, .fsync_batch_window_us = 100 });
 
     const Worker = struct {
         w: *wal.Wal,
@@ -145,9 +146,10 @@ test "wal concurrent appends preserve all records" {
     w.close();
 
     // Replay, count records
-    var data_dir = try std.fs.cwd().openDir(dir, .{ .iterate = true });
-    defer data_dir.close();
-    var segs = try segment.listSegments(alloc, data_dir);
+    const tio = @import("../testutil.zig").io();
+    var data_dir = try std.Io.Dir.cwd().openDir(tio, dir, .{ .iterate = true });
+    defer data_dir.close(tio);
+    var segs = try segment.listSegments(alloc, tio, data_dir);
     defer segs.deinit(alloc);
 
     var total: usize = 0;
@@ -155,7 +157,7 @@ test "wal concurrent appends preserve all records" {
     defer lsn_set.deinit();
 
     for (segs.items) |num| {
-        var it = try wal.Iterator.openSegment(alloc, data_dir, num);
+        var it = try wal.Iterator.openSegment(alloc, tio, data_dir, num);
         defer it.close();
         while (try it.next()) |rec| {
             try lsn_set.put(rec.lsn, {});
@@ -174,7 +176,7 @@ test "wal segment rotation" {
     defer removeTree(dir);
 
     // tiny segment to force rotation
-    var w = try wal.Wal.open(alloc, .{
+    var w = try wal.Wal.open(alloc, @import("../testutil.zig").io(), .{
         .dir_path = dir,
         .segment_max_size = 256,
         .fsync_mode = .always,
@@ -188,9 +190,10 @@ test "wal segment rotation" {
 
     w.close();
 
-    var data_dir = try std.fs.cwd().openDir(dir, .{ .iterate = true });
-    defer data_dir.close();
-    var segs = try segment.listSegments(alloc, data_dir);
+    const tio = @import("../testutil.zig").io();
+    var data_dir = try std.Io.Dir.cwd().openDir(tio, dir, .{ .iterate = true });
+    defer data_dir.close(tio);
+    var segs = try segment.listSegments(alloc, tio, data_dir);
     defer segs.deinit(alloc);
     try testing.expect(segs.items.len >= 2);
 }

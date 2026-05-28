@@ -46,7 +46,7 @@ pub const Tag = enum(u8) {
     created_lsn = 0x26,
 
     pub fn fromU8(b: u8) ?Tag {
-        return std.meta.intToEnum(Tag, b) catch null;
+        return std.enums.fromInt(Tag, b);
     }
 };
 

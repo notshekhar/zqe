@@ -4,12 +4,12 @@ const wal_mod = @import("wal/wal.zig");
 const engine_mod = @import("engine.zig");
 
 fn tmpDirPath(buf: []u8) ![]const u8 {
-    const v = std.crypto.random.int(u64);
+    const v = @import("testutil.zig").uniqueId();
     return std.fmt.bufPrint(buf, "/tmp/zqe-test-{x:0>16}", .{v});
 }
 
 fn removeTree(path: []const u8) void {
-    std.fs.cwd().deleteTree(path) catch {};
+    @import("testutil.zig").rmTree(path);
 }
 
 test "dlq: max attempts → DLQ" {
@@ -18,7 +18,7 @@ test "dlq: max attempts → DLQ" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     const id = try eng.push(.{
@@ -35,7 +35,7 @@ test "dlq: max attempts → DLQ" {
     try eng.fail(cid, 1, true, "boom");
 
     // promote (backoff = 1ms)
-    std.Thread.sleep(15 * std.time.ns_per_ms);
+    @import("testutil.zig").sleepMs(15);
     _ = try eng.promoteReady("q");
 
     // Second attempt
@@ -65,7 +65,7 @@ test "dlq: nack retry=false routes immediately" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{ .queue = "q", .payload = "x", .max_attempts = 10 });
@@ -118,7 +118,7 @@ test "dlq: lease-expiry route" {
     const dir = try tmpDirPath(&path_buf);
     defer removeTree(dir);
 
-    var wal = try wal_mod.Wal.open(alloc, .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
+    var wal = try wal_mod.Wal.open(alloc, @import("testutil.zig").io(), .{ .dir_path = dir, .fsync_mode = .always, .fsync_batch_window_us = 0 });
     var eng = try engine_mod.Engine.open(alloc, wal);
 
     _ = try eng.push(.{
@@ -128,7 +128,7 @@ test "dlq: lease-expiry route" {
         .lease_ms = 10,
     });
     _ = (try eng.claimNext("q", 1)).?;
-    std.Thread.sleep(30 * std.time.ns_per_ms);
+    @import("testutil.zig").sleepMs(30);
     _ = try eng.reclaimExpired("q");
 
     try testing.expectEqual(@as(usize, 1), eng.dlqCount("q"));

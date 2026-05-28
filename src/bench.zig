@@ -13,14 +13,13 @@ const Args = struct {
     dir: []const u8 = "/tmp/zqe-bench",
 };
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     log.setLevel(.warn); // quiet
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
-    const alloc = gpa.allocator();
+    const alloc = init.gpa;
+    const io = init.io;
 
     var args = Args{};
-    var it = try std.process.argsWithAllocator(alloc);
+    var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer it.deinit();
     _ = it.next();
     while (it.next()) |a| {
@@ -37,9 +36,9 @@ pub fn main() !void {
         if (std.mem.startsWith(u8, a, "--dir=")) args.dir = a[6..];
     }
 
-    std.fs.cwd().deleteTree(args.dir) catch {};
+    std.Io.Dir.cwd().deleteTree(io, args.dir) catch {};
 
-    var wal = try wal_mod.Wal.open(alloc, .{
+    var wal = try wal_mod.Wal.open(alloc, io, .{
         .dir_path = args.dir,
         .fsync_mode = args.sync_mode,
         .fsync_batch_window_us = 500,
@@ -66,7 +65,7 @@ pub fn main() !void {
         return;
     }
 
-    std.fs.cwd().deleteTree(args.dir) catch {};
+    std.Io.Dir.cwd().deleteTree(io, args.dir) catch {};
 }
 
 const Worker = struct {

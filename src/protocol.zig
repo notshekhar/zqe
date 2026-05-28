@@ -42,7 +42,7 @@ pub const Opcode = enum(u8) {
     err = 0xC8,
 
     pub fn fromU8(b: u8) ?Opcode {
-        return std.meta.intToEnum(Opcode, b) catch null;
+        return std.enums.fromInt(Opcode, b);
     }
 };
 
