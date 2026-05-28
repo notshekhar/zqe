@@ -5,17 +5,14 @@ const wal_mod = @import("wal/wal.zig");
 const engine_mod = @import("engine.zig");
 const server_mod = @import("server.zig");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     log.setLevel(.info);
     log.info("zqe starting", .{});
 
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
-    const alloc = gpa.allocator();
-
-    var threaded = std.Io.Threaded.init(alloc, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    // Zig 0.16 "juicy main": runtime hands us a leak-checked gpa + the
+    // platform-appropriate Io backend. No hand-rolled DebugAllocator/Threaded.
+    const alloc = init.gpa;
+    const io = init.io;
 
     var wal = try wal_mod.Wal.open(alloc, io, .{
         .dir_path = "data/wal",
